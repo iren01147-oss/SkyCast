@@ -3,11 +3,13 @@ package com.skycast.weather
 import android.Manifest
 import android.content.pm.PackageManager
 import android.location.Geocoder
+import android.location.LocationManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -20,6 +22,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -46,13 +51,15 @@ private val Panel = Color(0xFF11243B)
 private val Muted = Color(0xFF9DB0C7)
 private val Cyan = Color(0xFF71D9E8)
 private val White = Color(0xFFF4F8FC)
+private object AppContextHolder { lateinit var context: android.content.Context }
 
 private data class Hour(val time: String, val temp: Double, val code: Int, val rain: Int)
+private data class HistoricalPoint(val time: String, val temp: Double)
 private data class Day(val date: String, val high: Double, val low: Double, val code: Int, val rain: Int)
 private data class Snapshot(
     val temp: Double, val feels: Double, val code: Int, val humidity: Int,
     val wind: Double, val pressure: Double, val uv: Double, val rain: Int,
-    val hours: List<Hour>, val days: List<Day>
+    val hours: List<Hour>, val days: List<Day>, val history: List<HistoricalPoint>
 )
 
 class MainActivity : ComponentActivity() {
@@ -60,6 +67,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = android.graphics.Color.rgb(7, 20, 38)
         window.navigationBarColor = android.graphics.Color.rgb(7, 20, 38)
+        AppContextHolder.context = applicationContext
         setContent { SkyCastApp() }
     }
 }
@@ -91,16 +99,16 @@ private fun SkyCastApp() {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        if (grants.values.any { it }) {
+        if (grants[Manifest.permission.ACCESS_FINE_LOCATION] == true || grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true) {
             scope.launch {
                 try {
                     val client = LocationServices.getFusedLocationProviderClient(context)
-                    val loc = client.getCurrentLocation(
-                        Priority.PRIORITY_BALANCED_POWER_ACCURACY,
-                        CancellationTokenSource().token
-                    ).await()
-                    if (loc != null) loadWeather(loc.latitude, loc.longitude, "Current location")
-                    else error = "Location unavailable. Search for a city instead."
+                    val loc = client.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, CancellationTokenSource().token).await()
+                        ?: client.lastLocation.await()
+                    if (loc != null) {
+                        val label = withContext(Dispatchers.IO) { locationLabel(loc.latitude, loc.longitude) }
+                        loadWeather(loc.latitude, loc.longitude, label)
+                    } else error = "Location unavailable. Turn on device location and try again."
                 } catch (_: Exception) { error = "Unable to get your location." }
             }
         }
@@ -110,12 +118,20 @@ private fun SkyCastApp() {
         val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (fine || coarse) {
+            val manager = context.getSystemService(android.content.Context.LOCATION_SERVICE) as LocationManager
+            if (!manager.isProviderEnabled(LocationManager.GPS_PROVIDER) && !manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                error = "Device location is turned off. Enable Location in Android settings."
+                return
+            }
             scope.launch {
                 try {
                     val client = LocationServices.getFusedLocationProviderClient(context)
                     val loc = client.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, CancellationTokenSource().token).await()
-                    if (loc != null) loadWeather(loc.latitude, loc.longitude, "Current location")
-                    else error = "Location unavailable. Search for a city instead."
+                        ?: client.lastLocation.await()
+                    if (loc != null) {
+                        val label = withContext(Dispatchers.IO) { locationLabel(loc.latitude, loc.longitude) }
+                        loadWeather(loc.latitude, loc.longitude, label)
+                    } else error = "Location unavailable. Turn on device location and try again."
                 } catch (_: Exception) { error = "Unable to get your location." }
             }
         } else permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
@@ -212,6 +228,8 @@ private fun SkyCastApp() {
                         }
                     }
                 }
+                item { SectionTitle("Temperature history", "Previous 48 hours · hourly") }
+                item { TemperatureHistoryChart(w.history, fahrenheit) }
                 item { SectionTitle("Hourly forecast", "Next 24 hours") }
                 item {
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -306,7 +324,7 @@ private fun requestWeather(lat: Double, lon: Double): Snapshot {
         "&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,surface_pressure,wind_speed_10m" +
         "&hourly=temperature_2m,precipitation_probability,weather_code,uv_index" +
         "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
-        "&forecast_days=7&timezone=auto"
+        "&past_days=2&forecast_days=7&timezone=auto"
     val connection = (URL("https://api.open-meteo.com/v1/forecast?" + query).openConnection() as HttpURLConnection).apply {
         connectTimeout = 12000
         readTimeout = 12000
@@ -331,6 +349,9 @@ private fun requestWeather(lat: Double, lon: Double): Snapshot {
                 hourly.getJSONArray("precipitation_probability").optInt(i, 0)
             )
         }
+        val history = (0 until start).map { i ->
+            HistoricalPoint(hourLabel(times.getString(i)), hourly.getJSONArray("temperature_2m").getDouble(i))
+        }.takeLast(48)
         val dates = daily.getJSONArray("time")
         val days = (0 until dates.length()).map { i ->
             Day(
@@ -350,9 +371,69 @@ private fun requestWeather(lat: Double, lon: Double): Snapshot {
             current.getDouble("surface_pressure"),
             hourly.getJSONArray("uv_index").optDouble(start, 0.0),
             hourly.getJSONArray("precipitation_probability").optInt(start, 0),
-            hours, days
+            hours, days, history
         )
     } finally { connection.disconnect() }
+}
+
+
+@Composable
+private fun TemperatureHistoryChart(points: List<HistoricalPoint>, fahrenheit: Boolean) {
+    if (points.isEmpty()) {
+        Text("Historical temperature data is unavailable yet.", color = Muted, fontSize = 12.sp)
+        return
+    }
+    val values = points.map { if (fahrenheit) it.temp * 9 / 5 + 32 else it.temp }
+    val minValue = (values.minOrNull() ?: 0.0) - 1.5
+    val maxValue = (values.maxOrNull() ?: 1.0) + 1.5
+    Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(20.dp)).padding(16.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("${values.minOrNull()?.roundToInt()}° low", color = Muted, fontSize = 11.sp)
+            Text("${values.maxOrNull()?.roundToInt()}° high", color = Cyan, fontSize = 11.sp)
+        }
+        Spacer(Modifier.height(10.dp))
+        Canvas(Modifier.fillMaxWidth().height(170.dp)) {
+            val left = 12f
+            val right = size.width - 12f
+            val top = 12f
+            val bottom = size.height - 12f
+            val chartHeight = bottom - top
+            val chartWidth = right - left
+            for (i in 0..3) {
+                val y = top + chartHeight * i / 3f
+                drawLine(Color.White.copy(alpha = 0.10f), Offset(left, y), Offset(right, y), 1f)
+            }
+            val path = Path()
+            values.forEachIndexed { index, value ->
+                val x = left + chartWidth * index / (values.size - 1).coerceAtLeast(1)
+                val y = bottom - ((value - minValue) / (maxValue - minValue).coerceAtLeast(1.0)).toFloat() * chartHeight
+                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            drawPath(path, Cyan, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round))
+            val lastX = left + chartWidth
+            val lastY = bottom - ((values.last() - minValue) / (maxValue - minValue).coerceAtLeast(1.0)).toFloat() * chartHeight
+            drawCircle(Color(0xFFFFC857), radius = 5.dp.toPx(), center = Offset(lastX, lastY))
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("48h ago", color = Muted, fontSize = 10.sp)
+            Text("24h ago", color = Muted, fontSize = 10.sp)
+            Text("Now", color = Cyan, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+private fun locationLabel(latitude: Double, longitude: Double): String {
+    return try {
+        @Suppress("DEPRECATION")
+        val address = Geocoder(AppContextHolder.context, Locale.getDefault())
+            .getFromLocation(latitude, longitude, 1)?.firstOrNull()
+        val place = address?.locality ?: address?.subAdminArea ?: address?.adminArea
+        if (place.isNullOrBlank()) "Current location" else {
+            val country = address?.countryName
+            if (country.isNullOrBlank()) place else "$place, $country"
+        }
+    } catch (_: Exception) { "Current location" }
 }
 
 private fun tempText(celsius: Double, fahrenheit: Boolean): String {
