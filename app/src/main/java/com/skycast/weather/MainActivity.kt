@@ -13,6 +13,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -21,6 +23,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -54,12 +57,12 @@ private val White = Color(0xFFF4F8FC)
 private object AppContextHolder { lateinit var context: android.content.Context }
 
 private data class Hour(val time: String, val temp: Double, val code: Int, val rain: Int)
-private data class HistoricalPoint(val time: String, val temp: Double)
+private data class ChartPoint(val time: String, val temp: Double, val forecast: Boolean)
 private data class Day(val date: String, val high: Double, val low: Double, val code: Int, val rain: Int)
 private data class Snapshot(
     val temp: Double, val feels: Double, val code: Int, val humidity: Int,
     val wind: Double, val pressure: Double, val uv: Double, val rain: Int,
-    val hours: List<Hour>, val days: List<Day>, val history: List<HistoricalPoint>
+    val hours: List<Hour>, val days: List<Day>, val chart: List<ChartPoint>
 )
 
 class MainActivity : ComponentActivity() {
@@ -228,8 +231,8 @@ private fun SkyCastApp() {
                         }
                     }
                 }
-                item { SectionTitle("Temperature history", "Previous 48 hours · hourly") }
-                item { TemperatureHistoryChart(w.history, fahrenheit) }
+                item { SectionTitle("Temperature trend", "24h past · 24h forecast") }
+                item { TemperatureHistoryChart(w.chart, fahrenheit) }
                 item { SectionTitle("Hourly forecast", "Next 24 hours") }
                 item {
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -349,9 +352,10 @@ private fun requestWeather(lat: Double, lon: Double): Snapshot {
                 hourly.getJSONArray("precipitation_probability").optInt(i, 0)
             )
         }
-        val history = (0 until start).map { i ->
-            HistoricalPoint(hourLabel(times.getString(i)), hourly.getJSONArray("temperature_2m").getDouble(i))
-        }.takeLast(48)
+        val chartStart = (start - 24).coerceAtLeast(0)
+        val chart = (chartStart until minOf(start + 24, times.length())).map { i ->
+            ChartPoint(times.getString(i), hourly.getJSONArray("temperature_2m").getDouble(i), i >= start)
+        }
         val dates = daily.getJSONArray("time")
         val days = (0 until dates.length()).map { i ->
             Day(
@@ -371,57 +375,113 @@ private fun requestWeather(lat: Double, lon: Double): Snapshot {
             current.getDouble("surface_pressure"),
             hourly.getJSONArray("uv_index").optDouble(start, 0.0),
             hourly.getJSONArray("precipitation_probability").optInt(start, 0),
-            hours, days, history
+            hours, days, chart
         )
     } finally { connection.disconnect() }
 }
 
 
+
 @Composable
-private fun TemperatureHistoryChart(points: List<HistoricalPoint>, fahrenheit: Boolean) {
+private fun TemperatureHistoryChart(points: List<ChartPoint>, fahrenheit: Boolean) {
     if (points.isEmpty()) {
-        Text("Historical temperature data is unavailable yet.", color = Muted, fontSize = 12.sp)
+        Text("Temperature trend is unavailable.", color = Muted, fontSize = 12.sp)
         return
     }
+    var selectedIndex by remember(points) { mutableIntStateOf(points.indexOfFirst { it.forecast }.coerceAtLeast(0)) }
     val values = points.map { if (fahrenheit) it.temp * 9 / 5 + 32 else it.temp }
     val minValue = (values.minOrNull() ?: 0.0) - 1.5
     val maxValue = (values.maxOrNull() ?: 1.0) + 1.5
+    val selected = points[selectedIndex.coerceIn(points.indices)]
+    val selectedTemp = values[selectedIndex.coerceIn(values.indices)]
     Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(20.dp)).padding(16.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("${values.minOrNull()?.roundToInt()}° low", color = Muted, fontSize = 11.sp)
-            Text("${values.maxOrNull()?.roundToInt()}° high", color = Cyan, fontSize = 11.sp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column {
+                Text(if (selected.forecast) "FORECAST" else "RECORDED", color = if (selected.forecast) Color(0xFFFFC857) else Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                Text(String.format(Locale.US, "%.1f°", selectedTemp), color = White, fontSize = 27.sp, fontWeight = FontWeight.SemiBold)
+                Text(chartTimeLabel(selected.time), color = Muted, fontSize = 12.sp)
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text("LOW", color = Muted, fontSize = 9.sp)
+                Text(String.format(Locale.US, "%.1f°", values.minOrNull()), color = White, fontSize = 13.sp)
+                Spacer(Modifier.height(5.dp))
+                Text("HIGH", color = Muted, fontSize = 9.sp)
+                Text(String.format(Locale.US, "%.1f°", values.maxOrNull()), color = White, fontSize = 13.sp)
+            }
         }
-        Spacer(Modifier.height(10.dp))
-        Canvas(Modifier.fillMaxWidth().height(170.dp)) {
-            val left = 12f
-            val right = size.width - 12f
+        Spacer(Modifier.height(12.dp))
+        Canvas(Modifier.fillMaxWidth().height(176.dp)
+            .pointerInput(points) {
+                detectTapGestures { pos ->
+                    val x = (pos.x / size.width).coerceIn(0f, 1f)
+                    selectedIndex = (x * (points.size - 1)).roundToInt().coerceIn(points.indices)
+                }
+            }
+            .pointerInput(points) {
+                detectDragGestures(
+                    onDragStart = { pos ->
+                        val x = (pos.x / size.width).coerceIn(0f, 1f)
+                        selectedIndex = (x * (points.size - 1)).roundToInt().coerceIn(points.indices)
+                    },
+                    onDrag = { change, _ ->
+                        val x = (change.position.x / size.width).coerceIn(0f, 1f)
+                        selectedIndex = (x * (points.size - 1)).roundToInt().coerceIn(points.indices)
+                    }
+                )
+            }
+        ) {
+            val left = 10f
+            val right = size.width - 10f
             val top = 12f
             val bottom = size.height - 12f
             val chartHeight = bottom - top
             val chartWidth = right - left
+            fun pointX(index: Int) = left + chartWidth * index / (values.size - 1).coerceAtLeast(1)
+            fun pointY(index: Int) = bottom - ((values[index] - minValue) / (maxValue - minValue).coerceAtLeast(1.0)).toFloat() * chartHeight
             for (i in 0..3) {
                 val y = top + chartHeight * i / 3f
                 drawLine(Color.White.copy(alpha = 0.10f), Offset(left, y), Offset(right, y), 1f)
             }
-            val path = Path()
-            values.forEachIndexed { index, value ->
-                val x = left + chartWidth * index / (values.size - 1).coerceAtLeast(1)
-                val y = bottom - ((value - minValue) / (maxValue - minValue).coerceAtLeast(1.0)).toFloat() * chartHeight
-                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            val split = points.indexOfFirst { it.forecast }.coerceIn(0, points.size)
+            val pastPath = Path()
+            val futurePath = Path()
+            values.forEachIndexed { index, _ ->
+                val path = if (index < split) pastPath else futurePath
+                if (index == 0 || index == split) path.moveTo(pointX(index), pointY(index))
+                else path.lineTo(pointX(index), pointY(index))
             }
-            drawPath(path, Cyan, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round))
-            val lastX = left + chartWidth
-            val lastY = bottom - ((values.last() - minValue) / (maxValue - minValue).coerceAtLeast(1.0)).toFloat() * chartHeight
-            drawCircle(Color(0xFFFFC857), radius = 5.dp.toPx(), center = Offset(lastX, lastY))
+            drawPath(pastPath, Cyan, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round))
+            drawPath(futurePath, Color(0xFFFFC857), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round))
+            if (split in 1 until points.size) {
+                val x = pointX(split)
+                drawLine(Color.White.copy(alpha = .35f), Offset(x, top), Offset(x, bottom), 1.dp.toPx())
+            }
+            val sx = pointX(selectedIndex)
+            val sy = pointY(selectedIndex)
+            drawLine(Color.White.copy(alpha = .55f), Offset(sx, top), Offset(sx, bottom), 1.dp.toPx())
+            drawCircle(Color.White, radius = 7.dp.toPx(), center = Offset(sx, sy))
+            drawCircle(if (selected.forecast) Color(0xFFFFC857) else Cyan, radius = 4.dp.toPx(), center = Offset(sx, sy))
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(7.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("48h ago", color = Muted, fontSize = 10.sp)
-            Text("24h ago", color = Muted, fontSize = 10.sp)
-            Text("Now", color = Cyan, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+            Text("−24h", color = Muted, fontSize = 10.sp)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Box(Modifier.size(7.dp).background(Cyan, RoundedCornerShape(50)))
+                Text("Past", color = Muted, fontSize = 10.sp)
+                Spacer(Modifier.width(5.dp))
+                Box(Modifier.size(7.dp).background(Color(0xFFFFC857), RoundedCornerShape(50)))
+                Text("Forecast", color = Muted, fontSize = 10.sp)
+            }
+            Text("+24h", color = Muted, fontSize = 10.sp)
         }
+        Text("Touch or drag along the chart to inspect each hour.", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(top = 10.dp))
     }
 }
+
+private fun chartTimeLabel(value: String): String = try {
+    val parsed = SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US).parse(value)
+    if (parsed == null) value else SimpleDateFormat("EEE, MMM d · HH:mm", Locale.getDefault()).format(parsed)
+} catch (_: Exception) { value }
 
 private fun locationLabel(latitude: Double, longitude: Double): String {
     return try {
