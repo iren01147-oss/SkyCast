@@ -349,7 +349,7 @@ private fun requestWeather(lat: Double, lon: Double): Snapshot {
             current.getDouble("wind_speed_10m"),
             current.getDouble("surface_pressure"),
             hourly.getJSONArray("uv_index").optDouble(start, 0.0),
-            current.optDouble("precipitation", 0.0).roundToInt(),
+            hourly.getJSONArray("precipitation_probability").optInt(start, 0),
             hours, days
         )
     } finally { connection.disconnect() }
