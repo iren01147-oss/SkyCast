@@ -353,7 +353,7 @@ private fun requestWeather(lat: Double, lon: Double): Snapshot {
             )
         }
         val chartStart = (start - 24).coerceAtLeast(0)
-        val chart = (chartStart until minOf(start + 24, times.length())).map { i ->
+        val chart = (chartStart until minOf(start + 25, times.length())).map { i ->
             ChartPoint(times.getString(i), hourly.getJSONArray("temperature_2m").getDouble(i), i >= start)
         }
         val dates = daily.getJSONArray("time")
